@@ -1,0 +1,131 @@
+# =============================================================================
+# docker-compose.yml — Orchestrates the entire polyglot microservices stack.
+#
+# Services:
+#   1. postgres    — PostgreSQL 16 + pgvector extension (vector store + app DB)
+#   2. ai-service  — Python FastAPI + LangChain (embeddings → pgvector, LLM → Gemini)
+#   3. backend     — C# .NET 8 Web API, Onion Architecture (talks to ai-service + postgres)
+#   4. frontend    — React + Vite served by nginx
+#
+# How to run:
+#   docker-compose up --build
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # POSTGRES — PostgreSQL 16 with pgvector extension pre-installed
+  #
+  # The init SQL file enables the vector extension on first boot.
+  # Metadata columns use JSONB (pgJSON) for flexible schema-free storage.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: postgres
+    ports:
+      - '5432:5432' # Exposed for direct access from host (pgAdmin, DBeaver, etc.)
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-postgres.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - app-network
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # AI MICROSERVICE — Python FastAPI + LangChain
+  #
+  # Embeddings: Azure OpenAI (Cloud)
+  # Vector store: pgvector with JSONB metadata (langchain-postgres)
+  # Generation: Google Gemini via API
+  # ---------------------------------------------------------------------------
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    container_name: ai-service
+    ports:
+      - '8000:8000'
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - COURSE_MATERIAL_PATH=/app/data/course-material
+    volumes:
+      - course_material_data:/app/data/course-material
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # BACKEND — C# .NET 8 Web API (Onion Architecture)
+  # Connects directly to postgres.
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: backend
+    ports:
+      - "5000:8080"
+    env_file:
+      - .env
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - AiService__BaseUrl=http://ai-service:8000
+      - ConnectionStrings__PostgresDb=Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD};SSL Mode=Disable
+      - COURSE_MATERIAL_PATH=/app/data/course-material
+    volumes:
+      - course_material_data:/app/data/course-material
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ai-service:
+        condition: service_started
+    networks:
+      - app-network
+    restart: unless-stopped
+
+
+  # ---------------------------------------------------------------------------
+  # FRONTEND — React + Vite (served by nginx)
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:5000
+    container_name: frontend
+    ports:
+      - '3000:80'
+    depends_on:
+      - backend
+    networks:
+      - app-network
+    restart: unless-stopped
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+networks:
+  app-network:
+    driver: bridge
+
+# =============================================================================
+# VOLUMES
+# =============================================================================
+volumes:
+  postgres_data: # PostgreSQL data — vectors (pgvector) + metadata (JSONB)
+  course_material_data: # Shared volume for admin-uploaded course documents (PDF/DOCX)
